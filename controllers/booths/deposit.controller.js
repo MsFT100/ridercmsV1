@@ -379,8 +379,12 @@ router.get('/my-battery-status', verifyFirebaseToken, async (/** @type {any} */ 
 
       // On poll requests skip the background DB sync (non-essential).
       if (!isPoll) {
+        // Only write when something actually changed: this endpoint is polled by every
+        // rider, and an unconditional UPDATE per poll hammered the connection pool.
         client.query(
-          'UPDATE booth_slots SET charge_level_percent = $1, telemetry = $2, updated_at = NOW() WHERE id = $3',
+          `UPDATE booth_slots SET charge_level_percent = $1, telemetry = $2, updated_at = NOW()
+           WHERE id = $3
+             AND (charge_level_percent IS DISTINCT FROM $1 OR telemetry IS DISTINCT FROM $2::jsonb)`,
           [realTimeCharge, firebaseData.telemetry || null, slotId]
         ).catch(err => logger.error(`Failed to background-update slot ${slotId} with Firebase data:`, err));
       }

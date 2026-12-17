@@ -46,11 +46,12 @@ async function finalizeWithdrawalSession(client, slotId, slotIdentifier = null, 
     UPDATE booth_slots
     SET status = 'available', current_battery_id = NULL, updated_at = NOW()
     WHERE id = $1
+      AND EXISTS (SELECT 1 FROM selected) -- never reset the slot when there is no session to finalize
     RETURNING (SELECT id FROM updated_deposit) AS session_id,
               (SELECT consumed_deposit_id FROM selected) AS consumed_deposit_id;
   `;
 
-const updateResult = await client.query(finalizationQuery, [slotId, sessionId]);
+  const updateResult = await client.query(finalizationQuery, [slotId, sessionId]);
 
   if (updateResult.rowCount === 0) {
     return null;
@@ -412,26 +413,61 @@ async function completePaidWithdrawal(client, checkoutRequestId) {
     // 1. Find and lock the specific session row (mpesa_checkout_id is UNIQUE),
     //    preventing race conditions without needing booth/slot joins.
     const sessionRes = await client.query(
-      `SELECT id, status, user_id, amount
+      `SELECT id, status, user_id, amount, slot_id, consumed_deposit_id
        FROM deposits
        WHERE mpesa_checkout_id = $1 AND session_type = 'withdrawal'
        FOR UPDATE;`,
       [checkoutRequestId]
     );
 
-    if (sessionRes.rowCount === 0 || sessionRes.rows[0].status !== 'pending') {
-      // If no session is found, or if it's not pending, it means it was already processed.
-      // This is the core of our idempotency check.
+    if (sessionRes.rowCount === 0) {
       return false;
     }
 
     const {
       id: sessionId,
+      status: currentStatus,
       user_id: userId,
       amount,
+      slot_id: slotId,
+      consumed_deposit_id: consumedDepositId,
     } = sessionRes.rows[0];
 
-    // 2. Atomically update the status from 'pending' to 'in_progress'.
+    if (currentStatus === 'failed') {
+      // Money was confirmed by M-Pesa but a sweep (or an early non-zero status query)
+      // already marked this session 'failed'. Recover it so a paid rider is not left
+      // with an unrecorded withdrawal — but only while the slot is still safely theirs:
+      // the consumed deposit is still un-redeemed and no other withdrawal is active.
+      const recoverable = await client.query(
+        `SELECT 1
+         FROM deposits dep
+         WHERE dep.id = $1 AND dep.status = 'completed'
+           AND NOT EXISTS (
+             SELECT 1 FROM deposits o
+             WHERE o.slot_id = $2 AND o.session_type = 'withdrawal'
+               AND o.id <> $3 AND o.status IN ('pending', 'in_progress')
+           )`,
+        [consumedDepositId, slotId, sessionId]
+      );
+      if (recoverable.rowCount === 0) {
+        logger.warn(`Paid withdrawal ${sessionId} (${checkoutRequestId}) was already 'failed' and can no longer be recovered; needs admin refund/review.`);
+        await client.query(
+          `UPDATE deposits SET notes = COALESCE(notes, '') || '\n[' || NOW() || '] PAYMENT CONFIRMED after session failed; not recoverable, needs admin review.' WHERE id = $1`,
+          [sessionId]
+        );
+        return false;
+      }
+      logger.warn(`Recovering withdrawal ${sessionId}: M-Pesa confirmed payment after it was marked 'failed'.`);
+      await client.query(
+        `UPDATE deposits SET notes = COALESCE(notes, '') || '\n[' || NOW() || '] Recovered: payment confirmed after session was marked failed.' WHERE id = $1`,
+        [sessionId]
+      );
+    } else if (currentStatus !== 'pending') {
+      // Already processed. This is the core of our idempotency check.
+      return false;
+    }
+
+    // 2. Atomically move the session to 'in_progress'.
     await client.query("UPDATE deposits SET status = 'in_progress' WHERE id = $1", [sessionId]);
 
     // 3. Command is no longer sent here. User must scan the booth to trigger release.

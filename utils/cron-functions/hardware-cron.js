@@ -8,11 +8,24 @@ const { querySTKStatus } = require('../mpesa');
 const { completePaidWithdrawal, completePaidRental } = require('../sessionUtils');
 const { runMpesaReconciliation } = require('../reconciliationWorker');
 
+// Minimum gap between 'startCharging' commands for the same slot. Without it the
+// 5s timer re-sent the command every tick for any slot whose relay stayed off
+// (full battery, BMS pause, hardware busy), flooding Firebase and the logs and
+// provoking a stream of 'charging_resumed' ACKs.
+const START_CHARGING_COOLDOWN_MS = 2 * 60 * 1000;
+/** @type {Map<string, number>} slot key -> epoch ms of the last startCharging we sent */
+const lastStartChargingSent = new Map();
+// Cloud Run throttles CPU between requests, so queued 5s timers fire in bursts and
+// ran concurrently (3+ sends within 100ms). Only one check may run at a time.
+let chargingCheckRunning = false;
+
 /**
  * Checks for slots that meet all safety conditions for charging but are not currently charging.
  * If found, it sends a 'startCharging' command to the hardware.
  */
 async function checkChargingConditions() {
+  if (chargingCheckRunning) return;
+  chargingCheckRunning = true;
   let client;
 
   try {
@@ -63,9 +76,19 @@ async function checkChargingConditions() {
             telemetry.plugConnected === true;
 
           const isRelayOff = !telemetry.relayOn;
+          const command = slotData.command || {};
+          // Don't pile on: a startCharging is already waiting for the hardware, an
+          // admin/hardware asked to stop charging, or the battery is already full.
+          const alreadyPending = command.startCharging === true;
+          const stopRequested = command.stopCharging === true;
+          const isFull = Number(telemetry.soc) >= 100;
+          const slotKey = `${booth_uid}/${slot_identifier}`;
+          const lastSent = lastStartChargingSent.get(slotKey) || 0;
+          const coolingDown = Date.now() - lastSent < START_CHARGING_COOLDOWN_MS;
 
-          if (isSafe && isRelayOff) {
-            logger.info(`[HardwareCron] Slot ${booth_uid}/${slot_identifier} is safe but relay is OFF (Real-time). Sending 'startCharging'...`);
+          if (isSafe && isRelayOff && !alreadyPending && !stopRequested && !isFull && !coolingDown) {
+            lastStartChargingSent.set(slotKey, Date.now());
+            logger.info(`[HardwareCron] Slot ${slotKey} is safe but relay is OFF (Real-time). Sending 'startCharging'...`);
 
             // 1. Send command to Firebase to trigger the hardware
             await db.ref(`booths/${booth_uid}/slots/${slot_identifier}/command`).update({
@@ -84,6 +107,7 @@ async function checkChargingConditions() {
   } catch (error) {
     logger.error('[HardwareCron] Error checking charging conditions:', error);
   } finally {
+    chargingCheckRunning = false;
     if (client) {
       client.release();
     }
@@ -107,10 +131,16 @@ async function resolvePendingPayments() {
     //   because a returned rental only flips to 'completed' once paid)
     // M-Pesa STK push timeout is ~60s; by 45s the user has likely entered their PIN.
     const pendingQuery = `
-      SELECT id, session_type, mpesa_checkout_id
+      SELECT id, session_type, mpesa_checkout_id, status
       FROM deposits
       WHERE (
         (session_type = 'withdrawal' AND status = 'pending')
+        OR
+        -- Re-verify withdrawals a sweep failed in the last 2h: if M-Pesa says the
+        -- rider actually paid, completePaidWithdrawal recovers the session.
+        (session_type = 'withdrawal' AND status = 'failed'
+           AND (notes LIKE '%Auto-failed by cleanup sweep%' OR notes LIKE '%Proactive check failed%')
+           AND started_at > NOW() - INTERVAL '2 hours')
         OR
         (session_type = 'rental' AND status = 'in_progress'
            AND return_slot_id IS NOT NULL AND mpesa_checkout_id IS NOT NULL)
@@ -127,7 +157,7 @@ async function resolvePendingPayments() {
     logger.info(`[MpesaCron] Found ${rows.length} pending payment(s) to verify.`);
 
     for (const session of rows) {
-      const { id: sessionId, session_type: sessionType, mpesa_checkout_id: checkoutId } = session;
+      const { id: sessionId, session_type: sessionType, mpesa_checkout_id: checkoutId, status: sessionStatus } = session;
       try {
         const response = await querySTKStatus(checkoutId);
         const { ResultCode, ResultDesc } = response.data;
@@ -141,6 +171,9 @@ async function resolvePendingPayments() {
           if (completed) {
             logger.info(`[MpesaCron] Session ${sessionId} completed via proactive check.`);
           }
+        } else if (sessionStatus === 'failed') {
+          // Already failed and M-Pesa agrees it was not paid: nothing to do.
+          logger.debug(`[MpesaCron] Failed session ${sessionId} confirmed unpaid (M-Pesa: ${ResultCode}).`);
         } else {
           // Non-zero result code: payment failed or cancelled.
           // Only mark withdrawals as failed if older than 75s (well past M-Pesa timeout)
@@ -153,7 +186,11 @@ async function resolvePendingPayments() {
           );
           const ageSeconds = ageRes.rows[0]?.age_seconds || 0;
 
-          if (sessionType === 'withdrawal' && ageSeconds > 75) {
+          // 4999 = "transaction still under processing": the rider may be mid-PIN or the
+          // result is simply not final yet. Failing here is how paid withdrawals got lost.
+          const stillProcessing = String(ResultCode) === '4999';
+
+          if (sessionType === 'withdrawal' && ageSeconds > 75 && !stillProcessing) {
             logger.warn(`[MpesaCron] Marking session ${sessionId} as failed. M-Pesa code: ${ResultCode} (${ResultDesc})`);
             await client.query(
               `UPDATE deposits SET status = 'failed',
@@ -196,7 +233,8 @@ async function resolveStuckWithdrawals() {
     lookupClient = await pool.connect();
 
     const stuckWithdrawalsQuery = `
-      SELECT d.id, d.slot_id, d.user_id, s.slot_identifier, b.booth_uid
+      SELECT d.id, d.slot_id, d.user_id, s.slot_identifier, b.booth_uid,
+             EXTRACT(EPOCH FROM (NOW() - d.updated_at))::int AS age_seconds
       FROM deposits d
       JOIN booth_slots s ON d.slot_id = s.id
       JOIN booths b ON s.booth_id = b.id
@@ -228,7 +266,15 @@ async function resolveStuckWithdrawals() {
       const telemetry = slotData?.telemetry || {};
       const batteryInserted = telemetry.batteryInserted === true;
       const doorLocked = telemetry.doorLocked === true;
-      const batteryLeft = snapshot.exists() && !batteryInserted && !doorLocked;
+      // An empty slot normally re-locks once the rider closes the door, so
+      // "battery absent + door locked" is the usual end state of a successful
+      // withdrawal. Requiring an unlocked door left such sessions stuck forever.
+      // Trust a live `batteryInserted === false` once the session is old enough
+      // (15 min) that a transient telemetry flicker is not a plausible explanation;
+      // before that, still require the door to be unlocked.
+      const LOCKED_DOOR_GRACE_SECONDS = 15 * 60;
+      const batteryAbsent = snapshot.exists() && !batteryInserted;
+      const batteryLeft = batteryAbsent && (!doorLocked || session.age_seconds >= LOCKED_DOOR_GRACE_SECONDS);
 
       if (!batteryLeft) {
         logger.info(

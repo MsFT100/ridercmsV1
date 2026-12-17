@@ -67,6 +67,82 @@ function hasSlotChanged(slotBefore, slotAfter) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// ACK de-duplication.
+// The hardware ACK is a single Firebase field that the server clears after handling
+// it. Every telemetry tick queues another booth event whose snapshot still carries
+// the old ACK, so the queue replays it (5x collection_complete, 27x deposit_accepted,
+// bursts of charging_resumed). A replayed ACK must not be handled again within the
+// window; it is only remembered AFTER a successful handling so that a genuine
+// failure (e.g. a DB timeout) is still retried by the next event.
+// ---------------------------------------------------------------------------
+const ACK_DEDUPE_WINDOW_MS = 10 * 1000;
+/** @type {Map<string, {ack: string, at: number}>} */
+const handledAcks = new Map();
+
+/**
+ * Returns true when this ACK should be processed (not a replay of one just handled).
+ * An empty ACK means the slot was cleared, so the next ACK is always fresh.
+ * @param {string} key - `${boothUid}/${slotIdentifier}`.
+ * @param {string|undefined} ack - The ACK currently on the slot.
+ * @param {number} [now] - Epoch ms (injectable for tests).
+ * @returns {boolean} Whether to handle the ACK.
+ */
+function shouldHandleAck(key, ack, now = Date.now()) {
+  if (!ack) {
+    handledAcks.delete(key);
+    return false;
+  }
+  const prior = handledAcks.get(key);
+  return !(prior && prior.ack === ack && now - prior.at < ACK_DEDUPE_WINDOW_MS);
+}
+
+/**
+ * Remembers that an ACK was handled successfully.
+ * @param {string} key - `${boothUid}/${slotIdentifier}`.
+ * @param {string} ack - The ACK that was handled.
+ * @param {number} [now] - Epoch ms (injectable for tests).
+ * @returns {void}
+ */
+function markAckHandled(key, ack, now = Date.now()) {
+  handledAcks.set(key, { ack, at: now });
+}
+
+// ---------------------------------------------------------------------------
+// Battery-absence debounce.
+// A single telemetry sample with `batteryInserted: false` (booth controller
+// reboot, plug/contact glitch, comms blip) used to flip the slot to 'available',
+// clear its battery link and FAIL the rider's completed deposit — only for the
+// next sample to bring the battery back and `reconcileSlotDeposit` to restore it
+// ("Cleaned up orphaned deposit" / "Reconciled deposit failed -> completed" pairs
+// seconds apart). Meanwhile the rider's battery vanished from the app.
+// The destructive transition now requires the battery to stay absent for
+// ABSENCE_CONFIRM_MS; a delayed re-check guarantees it is applied even when no
+// further telemetry arrives for an empty slot.
+// ---------------------------------------------------------------------------
+const ABSENCE_CONFIRM_MS = 15 * 1000;
+/** @type {Map<string, number>} slot key -> epoch ms the battery was first seen absent */
+const absentSince = new Map();
+/** @type {Map<string, NodeJS.Timeout>} slot key -> pending re-check timer */
+const absenceRechecks = new Map();
+
+/**
+ * Tracks battery presence and reports whether an absence has lasted long enough
+ * to be trusted.
+ * @param {string} key - `${boothUid}/${slotIdentifier}`.
+ * @param {boolean} batteryInserted - Latest telemetry reading.
+ * @param {number} [now] - Epoch ms (injectable for tests).
+ * @returns {boolean} True only when the battery has been absent for the full window.
+ */
+function isBatteryAbsenceConfirmed(key, batteryInserted, now = Date.now()) {
+  if (batteryInserted) {
+    absentSince.delete(key);
+    return false;
+  }
+  if (!absentSince.has(key)) absentSince.set(key, now);
+  return now - /** @type {number} */ (absentSince.get(key)) >= ABSENCE_CONFIRM_MS;
+}
+
 // Serialize sync work per booth to avoid pool storms during bursty hardware updates.
 const boothSyncQueues = new Map();
 
@@ -190,13 +266,46 @@ async function handleDepositCompletion(pgClient, boothUid, slotIdentifier, slotI
         LIMIT 1
         FOR UPDATE
       )
-    RETURNING id;
+    RETURNING id, user_id;
   `;
   const depositUpdateResult = await pgClient.query(findAndUpdateDepositQuery, [chargeLevel, slotId]);
 
   if (depositUpdateResult.rowCount > 0) {
     const depositId = depositUpdateResult.rows[0].id;
+    const depositUserId = depositUpdateResult.rows[0].user_id;
     logger.info(`Deposit session ${depositId} for slot ${slotIdentifier} completed with initial charge ${chargeLevel}%.`);
+
+    // A slot holds exactly one rider battery. Any older 'completed' deposit by a
+    // DIFFERENT rider that was never redeemed (their withdrawal was lost, failed or
+    // never recorded) is stale: its battery is gone because this rider just put theirs
+    // in. Fail it so the previous renter's name can never resurface on this slot.
+    // Deposits still tied to a live withdrawal/rental are left for those flows.
+    try {
+      const staleRes = await pgClient.query(
+        `UPDATE deposits
+         SET status = 'failed',
+             updated_at = NOW(),
+             notes = COALESCE(notes, '') || '\n[' || NOW() || '] Superseded: a new deposit (#' || $3::text || ') completed on this slot.'
+         WHERE slot_id = $1
+           AND session_type = 'deposit'
+           AND status = 'completed'
+           AND id < $2
+           AND user_id <> $4
+           AND NOT EXISTS (
+             SELECT 1 FROM deposits w
+             WHERE w.consumed_deposit_id = deposits.id
+               AND w.session_type IN ('withdrawal', 'rental')
+               AND w.status NOT IN ('cancelled', 'failed')
+           )
+         RETURNING id`,
+        [slotId, depositId, String(depositId), depositUserId]
+      );
+      if (staleRes.rowCount > 0) {
+        logger.warn(`Superseded ${staleRes.rowCount} stale deposit(s) on ${slotIdentifier} (${staleRes.rows.map((r) => r.id).join(', ')}) after deposit ${depositId}.`);
+      }
+    } catch (staleError) {
+      logger.error(`Failed to supersede stale deposits on slot ${slotIdentifier}:`, staleError);
+    }
 
     // A user's own deposited battery is NOT assigned a battery identity: battery
     // IDs are reserved for the company's rental batteries. The slot's physical
@@ -262,6 +371,32 @@ async function handleWithdrawalCompletion(pgClient, slotIdentifier, slotId) {
 }
 
 /**
+ * Re-reads a slot shortly after its battery was first seen absent and re-runs the
+ * sync, so a genuine removal is applied even if the empty slot sends no more
+ * telemetry. If the battery came back meanwhile, the sync is a harmless no-op.
+ * @param {string} boothUid - The booth UID.
+ * @param {string} slotIdentifier - The slot identifier.
+ * @returns {void}
+ */
+function scheduleAbsenceRecheck(boothUid, slotIdentifier) {
+  const key = `${boothUid}/${slotIdentifier}`;
+  if (absenceRechecks.has(key)) return;
+
+  const timer = setTimeout(async () => {
+    absenceRechecks.delete(key);
+    try {
+      const snapshot = await getDatabase().ref(`booths/${boothUid}/slots/${slotIdentifier}`).get();
+      if (!snapshot.exists()) return;
+      enqueueBoothSync(boothUid, () => syncSlotState(boothUid, slotIdentifier, snapshot.val(), null));
+    } catch (error) {
+      logger.error(`[FirebaseSync] Absence re-check failed for ${key}:`, error);
+    }
+  }, ABSENCE_CONFIRM_MS + 500);
+  if (typeof timer.unref === 'function') timer.unref();
+  absenceRechecks.set(key, timer);
+}
+
+/**
  * Syncs a single slot's state from Firebase to PostgreSQL.
  * @param {string} boothUid - The unique identifier for the booth.
  * @param {string} slotIdentifier - The identifier for the slot (e.g., 'slot001').
@@ -319,7 +454,15 @@ async function syncSlotState(boothUid, slotIdentifier, slotData, slotBefore) {
     }
 
     // 3. Map Firebase data to PostgreSQL enums.
-    const newStatus = mapSlotStatus(slotData.status, dbStatus, batteryInserted);
+    // Hold an occupied slot as occupied until the battery has been absent long enough
+    // to rule out a telemetry flicker (see the debounce note above).
+    const absenceConfirmed = isBatteryAbsenceConfirmed(`${boothUid}/${slotIdentifier}`, batteryInserted);
+    const flickerHold = !batteryInserted && dbStatus === 'occupied' && !absenceConfirmed;
+    let newStatus = mapSlotStatus(slotData.status, dbStatus, batteryInserted);
+    if (flickerHold && newStatus === 'available') {
+      newStatus = 'occupied';
+      scheduleAbsenceRecheck(boothUid, slotIdentifier);
+    }
     const doorStatus = mapDoorStatus(!!telemetry.doorClosed, !!telemetry.doorLocked);
     const isCharging = !!telemetry.isCharging;
 
@@ -330,7 +473,7 @@ async function syncSlotState(boothUid, slotIdentifier, slotData, slotBefore) {
     // the battery physically cannot have left the slot, so a transient telemetry flicker
     // should not clear the link or fail deposits.
     const doorLocked = !!telemetry.doorLocked;
-    const batteryCleared = !batteryInserted && !doorLocked && dbStatus !== 'available' && dbStatus !== 'opening';
+    const batteryCleared = !batteryInserted && !doorLocked && !flickerHold && dbStatus !== 'available' && dbStatus !== 'opening';
     const result = await pgClient.query(
       `UPDATE booth_slots 
        SET 
@@ -364,6 +507,20 @@ async function syncSlotState(boothUid, slotIdentifier, slotData, slotBefore) {
       const rentalCollected = await finalizeRentalCollection(pgClient, slotId, slotIdentifier);
       if (rentalCollected) {
         logger.info(`Telemetry confirmed rental battery collected from ${slotIdentifier}.`);
+      } else {
+        // Telemetry-only fallback for paid withdrawals: the battery left a slot with
+        // an 'in_progress' withdrawal but the 'collection_complete' ACK never arrived
+        // (the ACK is a single overwritable field). Without this the withdrawal and
+        // the rider's deposit credit stay open forever and the admin sees
+        // "Awaiting Withdrawal" / the previous renter on an empty slot.
+        try {
+          const withdrawalDone = await handleWithdrawalCompletion(pgClient, slotIdentifier, slotId);
+          if (withdrawalDone) {
+            logger.info(`Telemetry confirmed withdrawal collected from ${slotIdentifier} (ACK fallback).`);
+          }
+        } catch (withdrawalError) {
+          logger.error(`Failed telemetry withdrawal completion for slot ${slotIdentifier}:`, withdrawalError);
+        }
       }
     }
 
@@ -462,7 +619,14 @@ async function syncSlotState(boothUid, slotIdentifier, slotData, slotBefore) {
       }
     }
 
-    if (ackMessage) {
+    const ackKey = `${boothUid}/${slotIdentifier}`;
+    let ackHandledOk = true;
+    if (!ackMessage) {
+      shouldHandleAck(ackKey, ackMessage); // ACK cleared: forget the last one so the next is fresh.
+    }
+    if (ackMessage && !shouldHandleAck(ackKey, ackMessage)) {
+      logger.debug(`Ignoring replayed ACK '${ackMessage}' for ${ackKey} (already handled).`);
+    } else if (ackMessage) {
       const db = getDatabase();
       const commandRef = db.ref(`booths/${boothUid}/slots/${slotIdentifier}/command`);
 
@@ -483,6 +647,7 @@ async function syncSlotState(boothUid, slotIdentifier, slotData, slotBefore) {
             // we allow the app to re-issue the command, which the hardware will see as a fresh trigger.
             await commandRef.update({ openForCollection: false, ack: "" });
           } catch (dbError) {
+            ackHandledOk = false;
             logger.error(`Failed to log hardware pulse for ${slotIdentifier}:`, dbError);
           }
           break;
@@ -505,6 +670,7 @@ async function syncSlotState(boothUid, slotIdentifier, slotData, slotBefore) {
             // Clear command and ACK to stop hardware reporting
             await commandRef.update({ openForCollection: false, ack: "" });
           } catch (dbError) {
+            ackHandledOk = false;
             logger.error(`Failed to finalize session in DB for slot ${slotIdentifier} after 'collection_complete' ACK:`, dbError);
           }
           break;
@@ -531,6 +697,7 @@ async function syncSlotState(boothUid, slotIdentifier, slotData, slotBefore) {
             // Clear command and ACK
             await commandRef.update({ openForDeposit: false, ack: "" });
           } catch (dbError) {
+            ackHandledOk = false;
             logger.error(`Failed to finalize deposit/rental-return session in DB for slot ${slotIdentifier} after 'deposit_accepted' ACK:`, dbError);
           }
           break;
@@ -629,22 +796,24 @@ async function syncSlotState(boothUid, slotIdentifier, slotData, slotBefore) {
         }
 
         case 'charging_resumed': {
-          logger.info(`Received 'charging_resumed' for slot ${slotIdentifier}. Updating DB: is_charging = true.`);
-          await pgClient.query("UPDATE booth_slots SET is_charging = true WHERE id = $1", [slotId]);
+          // Hardware repeats this ACK (and the stale value is re-read until cleared), so
+          // only write when the state actually changes and keep the log at debug level.
+          logger.debug(`Received 'charging_resumed' for slot ${slotIdentifier}.`);
+          await pgClient.query("UPDATE booth_slots SET is_charging = true WHERE id = $1 AND is_charging IS DISTINCT FROM true", [slotId]);
           await commandRef.update({ ack: "" });
           break;
         }
 
         case 'startCharging_accepted': {
-          logger.info(`Received 'startCharging_accepted' for slot ${slotIdentifier}. Updating DB: is_charging = true.`);
-          await pgClient.query("UPDATE booth_slots SET is_charging = true WHERE id = $1", [slotId]);
+          logger.debug(`Received 'startCharging_accepted' for slot ${slotIdentifier}.`);
+          await pgClient.query("UPDATE booth_slots SET is_charging = true WHERE id = $1 AND is_charging IS DISTINCT FROM true", [slotId]);
           await commandRef.update({ startCharging: false, ack: "" });
           break;
         }
 
         case 'stopCharging_done': {
-          logger.info(`Received 'stopCharging_done' for slot ${slotIdentifier}. Updating DB: is_charging = false.`);
-          await pgClient.query("UPDATE booth_slots SET is_charging = false WHERE id = $1", [slotId]);
+          logger.debug(`Received 'stopCharging_done' for slot ${slotIdentifier}.`);
+          await pgClient.query("UPDATE booth_slots SET is_charging = false WHERE id = $1 AND is_charging IS DISTINCT FROM false", [slotId]);
           await commandRef.update({ stopCharging: false, ack: "" });
           break;
         }
@@ -668,9 +837,9 @@ async function syncSlotState(boothUid, slotIdentifier, slotData, slotBefore) {
         }
 
         case 'battery_full': {
-          logger.info(`Received 'battery_full' ACK for slot ${slotIdentifier}. Updating DB: is_charging = false.`);
+          logger.debug(`Received 'battery_full' ACK for slot ${slotIdentifier}.`);
           // The battery is full, so we should stop charging it.
-          await pgClient.query("UPDATE booth_slots SET is_charging = false WHERE id = $1", [slotId]);
+          await pgClient.query("UPDATE booth_slots SET is_charging = false WHERE id = $1 AND is_charging IS DISTINCT FROM false", [slotId]);
           await commandRef.update({ ack: "" });
           break;
         }
@@ -706,6 +875,7 @@ async function syncSlotState(boothUid, slotIdentifier, slotData, slotBefore) {
             }
             await commandRef.update({ forceUnlock: false, ack: "" });
           } catch (dbError) {
+            ackHandledOk = false;
             logger.error(`Failed to process force unlock cleanup for ${slotIdentifier}:`, dbError);
           }
           break;
@@ -715,6 +885,9 @@ async function syncSlotState(boothUid, slotIdentifier, slotData, slotBefore) {
           logger.debug(`Received unhandled ACK '${ackMessage}' for slot ${slotIdentifier}. No action taken.`);
           break;
       }
+    }
+    if (ackMessage && ackHandledOk) {
+      markAckHandled(ackKey, ackMessage);
     }
     // --- End of ACK-based logic ---
 
@@ -783,4 +956,7 @@ module.exports = {
   handleWithdrawalCompletion, 
   handleDepositCompletion,
   syncSlotState,
+  shouldHandleAck,
+  markAckHandled,
+  isBatteryAbsenceConfirmed,
 };

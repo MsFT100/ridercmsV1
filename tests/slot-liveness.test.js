@@ -95,7 +95,7 @@ describe('Slot liveness + stuck-session safety', () => {
     });
 
     test('firebaseSync exports syncSlotState', () => {
-      assert.match(firebaseSyncSource, /handleDepositCompletion,\s*syncSlotState,\s*\};/);
+      assert.match(firebaseSyncSource, /handleDepositCompletion,\s*syncSlotState,/);
     });
   });
 });

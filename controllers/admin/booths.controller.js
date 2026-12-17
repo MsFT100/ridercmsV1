@@ -77,6 +77,10 @@ router.get('/booths', [verifyFirebaseToken, isAdmin],
           WHERE aw.slot_id = s.id
             AND aw.session_type = 'withdrawal'
             AND aw.status IN ('pending', 'in_progress')
+            -- A withdrawal can only be "awaiting" while a battery is physically in the
+            -- slot. On an 'available' (empty) slot it is a stale session whose
+            -- completion was missed; the cleanup resolves it, the UI must not show it.
+            AND s.status <> 'available'
         ) AS has_active_withdrawal,
         -- True when the slot holds an unowned battery (rental-pool stock):
         -- occupied, physically has a battery, and no user "owns" it via an
@@ -214,6 +218,10 @@ router.get('/booths/status', [verifyFirebaseToken, isAdmin], async (req, res) =>
           WHERE aw.slot_id = s.id
             AND aw.session_type = 'withdrawal'
             AND aw.status IN ('pending', 'in_progress')
+            -- A withdrawal can only be "awaiting" while a battery is physically in the
+            -- slot. On an 'available' (empty) slot it is a stale session whose
+            -- completion was missed; the cleanup resolves it, the UI must not show it.
+            AND s.status <> 'available'
         ) AS has_active_withdrawal,
         -- True when the slot holds an unowned battery (rental-pool stock).
         (s.status = 'occupied' AND s.current_battery_id IS NOT NULL AND last_deposit.user_id IS NULL) AS is_rental_pool
@@ -1247,6 +1255,10 @@ router.get('/booths/:boothUid', [verifyFirebaseToken, isAdmin], async (req, res)
           WHERE aw.slot_id = s.id
             AND aw.session_type = 'withdrawal'
             AND aw.status IN ('pending', 'in_progress')
+            -- A withdrawal can only be "awaiting" while a battery is physically in the
+            -- slot. On an 'available' (empty) slot it is a stale session whose
+            -- completion was missed; the cleanup resolves it, the UI must not show it.
+            AND s.status <> 'available'
         ) AS has_active_withdrawal
       FROM booth_slots s
       LEFT JOIN batteries bat ON s.current_battery_id = bat.id
