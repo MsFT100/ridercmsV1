@@ -179,12 +179,12 @@ describe('resolveStuckWithdrawals: locked-door grace', () => {
   });
 
   test('empty + re-locked door waits during the grace period', async () => {
-    await run({ ageSeconds: 400, telemetry: { batteryInserted: false, doorLocked: true } });
+    await run({ ageSeconds: 10, telemetry: { batteryInserted: false, doorLocked: true } });
     expect(mockHandleWithdrawalCompletion).not.toHaveBeenCalled();
   });
 
-  test('empty + re-locked door completes once the session is 15+ minutes old (the slot005 case)', async () => {
-    await run({ ageSeconds: 16 * 60, telemetry: { batteryInserted: false, doorLocked: true } });
+  test('empty + re-locked door completes once the session is past the 30s grace (the slot005 case)', async () => {
+    await run({ ageSeconds: 60, telemetry: { batteryInserted: false, doorLocked: true } });
     expect(mockHandleWithdrawalCompletion).toHaveBeenCalledTimes(1);
   });
 

@@ -548,6 +548,21 @@ async function syncSlotState(boothUid, slotIdentifier, slotData, slotBefore) {
       }
     }
 
+    // 4c. The battery has been absent past the debounce but `batteryCleared` was false
+    // (the rider re-locked the empty slot, or the slot was already marked available).
+    // The absence is confirmed, so an 'in_progress' withdrawal on this slot is done.
+    // Without this the slot sat on "Awaiting Withdrawal" until the cron's slow fallback.
+    if (!batteryCleared && !batteryInserted && absenceConfirmed) {
+      try {
+        const lateDone = await handleWithdrawalCompletion(pgClient, slotIdentifier, slotId);
+        if (lateDone) {
+          logger.info(`Telemetry confirmed withdrawal collected from ${slotIdentifier} (empty slot, door re-locked).`);
+        }
+      } catch (lateError) {
+        logger.error(`Failed late telemetry withdrawal completion for slot ${slotIdentifier}:`, lateError);
+      }
+    }
+
     // 5. Defensive cleanup: If the slot just transitioned to 'available' from a non-available
     // state (battery physically removed), fail any orphaned unredeemed completed deposits.
     // This is the critical safety net that prevents double-allocation: without this, a stale

@@ -371,11 +371,14 @@ router.get('/booths/status', [verifyFirebaseToken, isAdmin], async (req, res) =>
               doorStatus: telemetry.doorLocked ? 'locked' : (telemetry.doorClosed ? 'closed' : 'open'),
               relayState: telemetry.relayOn ? 'ON' : 'OFF',
               isCharging: isCharging,
-               userName: slotUserMap[slotIdentifier] || null, // Add user's name here
-               userPhone: slotUserPhoneMap[slotIdentifier] || null,
+               // A slot the hardware reports empty has no owner, whatever the DB says.
+               userName: (slotData.status === 'available' && telemetry.batteryInserted !== true) ? null : (slotUserMap[slotIdentifier] || null),
+               userPhone: (slotData.status === 'available' && telemetry.batteryInserted !== true) ? null : (slotUserPhoneMap[slotIdentifier] || null),
                userEmail: slotUserEmailMap[slotIdentifier] || null,
                pendingManualUnlock: slotManualUnlockMap[slotIdentifier] || false,
-              awaitingWithdrawal: slotAwaitingWithdrawalMap[slotIdentifier] || false,
+              // Never show "awaiting" on a slot the hardware reports empty.
+              awaitingWithdrawal: (slotAwaitingWithdrawalMap[slotIdentifier] || false)
+                && !(slotData.status === 'available' && telemetry.batteryInserted !== true),
               depositInProgress: slotDepositInProgressMap[slotIdentifier] || null,
               isRentalPool: slotPoolMap[slotIdentifier] || false,
               telemetry: telemetry,

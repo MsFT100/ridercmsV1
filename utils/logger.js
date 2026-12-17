@@ -4,7 +4,7 @@ require('winston-daily-rotate-file');
 
 const isProduction = process.env.NODE_ENV === 'production';
 
-const logLevels = {
+const logLevels = { 
   console: {
     format: winston.format.combine(
       winston.format.colorize(),

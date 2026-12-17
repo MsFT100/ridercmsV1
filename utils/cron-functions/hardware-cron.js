@@ -240,7 +240,7 @@ async function resolveStuckWithdrawals() {
       JOIN booths b ON s.booth_id = b.id
       WHERE d.session_type = 'withdrawal'
         AND d.status = 'in_progress'
-        AND d.updated_at < NOW() - INTERVAL '5 minutes'
+        AND d.updated_at < NOW() - INTERVAL '30 seconds'
     `;
     const stuckRes = await lookupClient.query(stuckWithdrawalsQuery);
     stuckRows = stuckRes.rows;
@@ -272,7 +272,8 @@ async function resolveStuckWithdrawals() {
       // Trust a live `batteryInserted === false` once the session is old enough
       // (15 min) that a transient telemetry flicker is not a plausible explanation;
       // before that, still require the door to be unlocked.
-      const LOCKED_DOOR_GRACE_SECONDS = 15 * 60;
+      // The sync path already debounces flicker (15s), so a short grace is enough here.
+      const LOCKED_DOOR_GRACE_SECONDS = 30;
       const batteryAbsent = snapshot.exists() && !batteryInserted;
       const batteryLeft = batteryAbsent && (!doorLocked || session.age_seconds >= LOCKED_DOOR_GRACE_SECONDS);
 
@@ -764,14 +765,13 @@ function startCronJob() {
     });
   }, 5 * 1000);
 
-  // Resolve stuck withdrawals every 90 seconds
-  // This ensures sessions are auto-completed ~6.5 minutes after getting stuck
-  // (5 min threshold + 90s check window)
+  // Resolve stuck withdrawals every 20 seconds (30s threshold), so a withdrawal whose
+  // completion event was missed clears within about a minute of the battery leaving.
   setInterval(() => {
     resolveStuckWithdrawals().catch((err) => {
       logger.error('[CleanupCron] Scheduled stuck resolution failed:', err);
     });
-  }, 90 * 1000);
+  }, 20 * 1000);
 
   // Revert stale admin rental-stock placements every 60 seconds
   // (2 min threshold + 60s check window -> ~3 minutes max)
