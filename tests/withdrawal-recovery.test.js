@@ -120,13 +120,13 @@ describe('handleDepositCompletion supersedes stale deposits', () => {
       if (text.includes("status = 'completed'") && text.includes('initial_charge_level')) {
         return { rowCount: 1, rows: [{ id: 100, user_id: 'riderB' }] };
       }
-      if (text.includes('Superseded')) return { rowCount: 1, rows: [{ id: 90 }] };
+      if (text.includes('Superseded: a new deposit')) return { rowCount: 1, rows: [{ id: 90 }] };
       return { rowCount: 1, rows: [] };
     });
 
     assert.equal(await handleDepositCompletion(client, 'booth', 'slot005', 5, { soc: 50 }), true);
 
-    const stale = client.calls.find((c) => c.text.includes('Superseded'));
+    const stale = client.calls.find((c) => c.text.includes('Superseded: a new deposit'));
     assert.ok(stale, 'stale-deposit sweep must run');
     assert.deepEqual(stale.params, [5, 100, '100', 'riderB']);
     assert.match(stale.text, /id < \$2/);
@@ -139,7 +139,7 @@ describe('handleDepositCompletion supersedes stale deposits', () => {
       if (text.includes("status = 'completed'") && text.includes('initial_charge_level')) {
         return { rowCount: 1, rows: [{ id: 100, user_id: 'riderB' }] };
       }
-      if (text.includes('Superseded')) throw new Error('boom');
+      if (text.includes('Superseded: a new deposit')) throw new Error('boom');
       return { rowCount: 1, rows: [] };
     });
     assert.equal(await handleDepositCompletion(client, 'booth', 'slot005', 5, { soc: 50 }), true);
@@ -148,7 +148,7 @@ describe('handleDepositCompletion supersedes stale deposits', () => {
   test('does nothing when no opening deposit matched', async () => {
     const client = fakeClient(() => ({ rowCount: 0, rows: [] }));
     assert.equal(await handleDepositCompletion(client, 'booth', 'slot005', 5, {}), false);
-    assert.equal(client.calls.some((c) => c.text.includes('Superseded')), false);
+    assert.equal(client.calls.some((c) => c.text.includes('Superseded: a new deposit')), false);
   });
 });
 

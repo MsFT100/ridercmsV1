@@ -275,6 +275,30 @@ async function handleDepositCompletion(pgClient, boothUid, slotIdentifier, slotI
     const depositUserId = depositUpdateResult.rows[0].user_id;
     logger.info(`Deposit session ${depositId} for slot ${slotIdentifier} completed with initial charge ${chargeLevel}%.`);
 
+    // Any OLDER 'opening' deposit on this slot is stale: that rider lost the slot (a
+    // force-unlock/reset freed it, or they never came back) and this rider's battery
+    // is the one inside now. Left alone it kept showing "deposit in progress" under
+    // the previous rider's name for hours.
+    try {
+      const staleOpening = await pgClient.query(
+        `UPDATE deposits
+         SET status = 'cancelled',
+             updated_at = NOW(),
+             notes = COALESCE(notes, '') || '\n[' || NOW() || '] Superseded: deposit #' || $3::text || ' completed on this slot.'
+         WHERE slot_id = $1
+           AND session_type = 'deposit'
+           AND status = 'opening'
+           AND id < $2
+         RETURNING id`,
+        [slotId, depositId, String(depositId)]
+      );
+      if (staleOpening.rowCount > 0) {
+        logger.warn(`Cancelled ${staleOpening.rowCount} stale opening deposit(s) on ${slotIdentifier} (${staleOpening.rows.map((r) => r.id).join(', ')}) after deposit ${depositId}.`);
+      }
+    } catch (staleOpeningError) {
+      logger.error(`Failed to cancel stale opening deposits on slot ${slotIdentifier}:`, staleOpeningError);
+    }
+
     // A slot holds exactly one rider battery. Any older 'completed' deposit by a
     // DIFFERENT rider that was never redeemed (their withdrawal was lost, failed or
     // never recorded) is stale: its battery is gone because this rider just put theirs
@@ -583,12 +607,19 @@ async function syncSlotState(boothUid, slotIdentifier, slotData, slotBefore) {
     // returns false when no rider deposit matches, so rental returns/placements
     // (handled below) are unaffected. Requiring plugConnected avoids finalizing on
     // a 'rejected_no_plug' state.
+    // The slot is not always still 'opening' when the rider finally locks the door (there
+    // is no time limit): an admin force-unlock/reset or a stale-slot sweep may have moved
+    // it to 'available'/'occupied' while the deposit stayed 'opening', after which the
+    // battery arriving left the deposit stuck forever with no owner name. So also try on
+    // the rising edge of "secured" for such slots (one cheap query per edge, not per tick).
+    const isSecured = (tm) =>
+      !!tm && tm.batteryInserted === true && tm.doorClosed === true &&
+      tm.doorLocked === true && tm.plugConnected === true;
+    const securedNow = isSecured(telemetry);
+    const securedRisingEdge = securedNow && !isSecured(slotBefore?.telemetry);
     if (
-      batteryInserted &&
-      newStatus === 'opening' &&
-      telemetry.doorClosed === true &&
-      telemetry.doorLocked === true &&
-      telemetry.plugConnected === true
+      securedNow &&
+      (newStatus === 'opening' || (newStatus === 'occupied' && securedRisingEdge))
     ) {
       try {
         const depositCompleted = await handleDepositCompletion(pgClient, boothUid, slotIdentifier, slotId, telemetry);
@@ -773,8 +804,13 @@ async function syncSlotState(boothUid, slotIdentifier, slotData, slotBefore) {
           logger.warn(`Received deposit failure ACK '${ackMessage}' for slot ${slotIdentifier}. Cancelling pending deposit session.`);
           // The deposit failed. Cancel the session and free up the slot.
           const cancelQueryResult = await pgClient.query(
-            "UPDATE deposits SET status = 'cancelled' WHERE slot_id = $1 AND status = 'opening' AND session_type = 'deposit' RETURNING id",
-            [slotId]
+            `UPDATE deposits
+             SET status = 'cancelled',
+                 updated_at = NOW(),
+                 notes = COALESCE(notes, '') || '\n[' || NOW() || '] Cancelled by hardware ACK: ' || $2
+             WHERE slot_id = $1 AND status = 'opening' AND session_type = 'deposit'
+             RETURNING id`,
+            [slotId, ackMessage]
           );
           if (cancelQueryResult.rowCount > 0) {
             logger.info(`Session ${cancelQueryResult.rows[0].id} marked as 'cancelled' due to deposit failure.`);

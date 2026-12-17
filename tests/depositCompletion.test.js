@@ -100,7 +100,7 @@ describe('firebaseSync: telemetry deposit fallback + failure guard', () => {
     assert.match(source, /Telemetry confirmed own-battery deposit/);
     assert.match(source, /handleDepositCompletion\(pgClient, boothUid, slotIdentifier, slotId, telemetry\)/);
     // The fallback must require the battery be fully secured, not merely present.
-    assert.match(source, /telemetry\.plugConnected === true/);
+    assert.match(source, /tm\.plugConnected === true/);
   });
 
   test('a late deposit-failure ACK cannot clobber an already-occupied slot', () => {

@@ -121,3 +121,45 @@ describe('syncSlotState flicker handling', () => {
     expect(mockGet).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('stuck "opening" deposit when the slot is no longer opening', () => {
+  const SECURE = { batteryInserted: true, doorClosed: true, doorLocked: true, plugConnected: true, soc: 70 };
+
+  /** @param {boolean} depositMatches - Whether an opening deposit exists for the slot. */
+  function wireDeposit(depositMatches) {
+    mockClient.query.mockReset();
+    mockClient.query.mockImplementation(async (text) => {
+      if (text.includes('SELECT bs.id, bs.status')) return { rowCount: 1, rows: [{ id: 5, status: 'occupied', booth_id: 1 }] };
+      if (text.includes('telemetry = $5')) return { rowCount: 1, rows: [{ id: 5 }] };
+      if (text.includes('initial_charge_level')) {
+        return depositMatches ? { rowCount: 1, rows: [{ id: 77, user_id: 'riderD' }] } : { rowCount: 0, rows: [] };
+      }
+      return { rowCount: 0, rows: [] };
+    });
+  }
+  const completions = () => mockClient.query.mock.calls.filter(([t]) => t.includes('initial_charge_level'));
+
+  test('completes the opening deposit when the rider locks the door on an occupied slot', async () => {
+    wireDeposit(true);
+    await syncSlotState('boothS', uid(), slot(SECURE), slot({ ...SECURE, doorLocked: false }));
+    expect(completions()).toHaveLength(1);
+  });
+
+  test('does not query on every tick: only on the rising edge of "secured"', async () => {
+    wireDeposit(true);
+    const id = uid();
+    await syncSlotState('boothS', id, slot({ ...SECURE, soc: 71 }), slot(SECURE));
+    await syncSlotState('boothS', id, slot({ ...SECURE, soc: 72 }), slot({ ...SECURE, soc: 71 }));
+    expect(completions()).toHaveLength(0);
+  });
+
+  test('cancels older opening deposits on the slot once a newer one completes', async () => {
+    wireDeposit(true);
+    await syncSlotState('boothS', uid(), slot(SECURE), slot({ ...SECURE, doorLocked: false }));
+    const stale = mockClient.query.mock.calls.find(([t]) => t.includes("Superseded: deposit #"));
+    expect(stale).toBeTruthy();
+    expect(stale[0]).toContain("status = 'opening'");
+    expect(stale[0]).toContain('id < $2');
+    expect(stale[1]).toEqual([5, 77, '77']);
+  });
+});

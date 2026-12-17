@@ -91,7 +91,7 @@ describe('Slot liveness + stuck-session safety', () => {
 
   describe('module exports', () => {
     test('hardware-cron exports reconcileStaleSlots', () => {
-      assert.match(hardwareCronSource, /reconcileStaleSlots,\s*\};/);
+      assert.match(hardwareCronSource, /reconcileStaleSlots,/);
     });
 
     test('firebaseSync exports syncSlotState', () => {

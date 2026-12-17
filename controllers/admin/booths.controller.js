@@ -212,6 +212,8 @@ router.get('/booths/status', [verifyFirebaseToken, isAdmin], async (req, res) =>
         u.phone AS user_phone,
         u.email AS user_email,
         manual_wd.manual_withdrawal_id IS NOT NULL AS pending_manual_unlock,
+        opening_dep.started_at AS deposit_started_at,
+        opening_dep.user_name AS deposit_user_name,
         -- True while a withdrawal session is awaiting payment or battery removal.
         EXISTS (
           SELECT 1 FROM deposits aw
@@ -260,6 +262,27 @@ router.get('/booths/status', [verifyFirebaseToken, isAdmin], async (req, res) =>
         LIMIT 1
       ) last_deposit ON true
       LEFT JOIN users u ON last_deposit.user_id = u.user_id
+      -- A rider has opened the door and is still placing the battery. They can lock it
+      -- at any time (no limit); surface that so the admin does not mistake the wait
+      -- for a fault and reset the slot.
+      LEFT JOIN LATERAL (
+        SELECT COALESCE(od.started_at, od.created_at) AS started_at, odu.name AS user_name
+        FROM deposits od
+        LEFT JOIN users odu ON odu.user_id = od.user_id
+        WHERE od.slot_id = s.id
+          AND od.session_type = 'deposit'
+          AND od.status = 'opening'
+          -- Not stale: a newer deposit on the same slot means this rider lost the slot.
+          AND NOT EXISTS (
+            SELECT 1 FROM deposits nd
+            WHERE nd.slot_id = od.slot_id
+              AND nd.session_type = 'deposit'
+              AND nd.id > od.id
+              AND nd.status IN ('opening', 'in_progress', 'completed')
+          )
+        ORDER BY od.created_at DESC
+        LIMIT 1
+      ) opening_dep ON true
       -- Detect completed or in-progress manual withdrawals pending unlock (within last 24h).
       -- Only flag if the slot is still physically occupied (status = 'occupied'), so
       -- already-unlocked slots (status 'available') don't show the alert.
@@ -299,10 +322,14 @@ router.get('/booths/status', [verifyFirebaseToken, isAdmin], async (req, res) =>
           slotUserEmailMap: {},
           slotManualUnlockMap: {},
           slotPoolMap: {},
-          slotAwaitingWithdrawalMap: {}
+          slotAwaitingWithdrawalMap: {},
+          slotDepositInProgressMap: {}
         };
       }
       if (row.slot_identifier) {
+        acc[row.booth_uid].slotDepositInProgressMap[row.slot_identifier] = row.deposit_started_at
+          ? { startedAt: row.deposit_started_at, userName: row.deposit_user_name || null }
+          : null;
         acc[row.booth_uid].slotUserMap[row.slot_identifier] = row.user_name;
         acc[row.booth_uid].slotUserPhoneMap[row.slot_identifier] = row.user_phone;
         acc[row.booth_uid].slotUserEmailMap[row.slot_identifier] = row.user_email;
@@ -314,7 +341,7 @@ router.get('/booths/status', [verifyFirebaseToken, isAdmin], async (req, res) =>
     }, {});
 
     // 2. Fetch real-time data from Firebase for each unique booth.
-    const boothStatusPromises = Object.values(groupedBooths).map(async ({ details: booth, slotUserMap, slotUserPhoneMap, slotUserEmailMap, slotManualUnlockMap, slotPoolMap, slotAwaitingWithdrawalMap }) => {
+    const boothStatusPromises = Object.values(groupedBooths).map(async ({ details: booth, slotUserMap, slotUserPhoneMap, slotUserEmailMap, slotManualUnlockMap, slotPoolMap, slotAwaitingWithdrawalMap, slotDepositInProgressMap }) => {
       const boothRef = db.ref(`booths/${booth.booth_uid}`);
       const snapshot = await boothRef.get();
 
@@ -349,6 +376,7 @@ router.get('/booths/status', [verifyFirebaseToken, isAdmin], async (req, res) =>
                userEmail: slotUserEmailMap[slotIdentifier] || null,
                pendingManualUnlock: slotManualUnlockMap[slotIdentifier] || false,
               awaitingWithdrawal: slotAwaitingWithdrawalMap[slotIdentifier] || false,
+              depositInProgress: slotDepositInProgressMap[slotIdentifier] || null,
               isRentalPool: slotPoolMap[slotIdentifier] || false,
               telemetry: telemetry,
               // The battery object contains the most up-to-date info.
@@ -1500,7 +1528,7 @@ router.get('/booths/:boothUid/slots/:slotIdentifier', [verifyFirebaseToken, isAd
  */
 router.post('/booths/:boothUid/reset-slots', [verifyFirebaseToken, isAdmin], async (req, res) => {
   const { boothUid } = req.params;
-  const { slotIdentifier } = req.body; // Optional: to reset a single slot
+  const { slotIdentifier, force } = req.body; // slotIdentifier optional: reset a single slot
 
   const pool = await poolPromise;
   const client = await pool.connect();
@@ -1510,11 +1538,60 @@ router.post('/booths/:boothUid/reset-slots', [verifyFirebaseToken, isAdmin], asy
     // 1. Get the internal booth ID
     const boothRes = await client.query('SELECT id FROM booths WHERE booth_uid = $1', [boothUid]);
     if (boothRes.rows.length === 0) {
+      await client.query('ROLLBACK');
       return res.status(404).json({ error: `Booth with UID ${boothUid} not found.` });
     }
 
     const booth = boothRes.rows[0];
     const boothId = booth.id;
+
+    // 1b. Safety check. A reset fails every live session, frees the slot and blanks its
+    // Firebase node, so the next rider can be handed a slot that still holds someone's
+    // battery. A rider can lock the door at ANY time after opening it (there is no
+    // limit), and the dashboard used to show nothing meanwhile, so a reset there is
+    // almost always a mistake. Refuse unless the admin explicitly confirms with
+    // `force: true`.
+    if (force !== true) {
+      const liveRes = await client.query(
+        `SELECT s.slot_identifier, d.id AS session_id, d.status,
+                COALESCE(d.started_at, d.created_at) AS since, u.name AS user_name
+         FROM deposits d
+         JOIN booth_slots s ON d.slot_id = s.id
+         LEFT JOIN users u ON u.user_id = d.user_id
+         WHERE s.booth_id = $1
+           ${slotIdentifier ? 'AND s.slot_identifier = $2' : ''}
+           AND d.session_type = 'deposit'
+           AND (
+             d.status = 'opening'
+             OR (d.status = 'completed' AND s.status = 'occupied'
+                 AND NOT EXISTS (
+                   SELECT 1 FROM deposits w
+                   WHERE w.consumed_deposit_id = d.id
+                     AND w.session_type IN ('withdrawal', 'rental')
+                     AND w.status NOT IN ('cancelled', 'failed')
+                 ))
+           )
+         ORDER BY s.slot_identifier`,
+        slotIdentifier ? [boothId, slotIdentifier] : [boothId]
+      );
+
+      if (liveRes.rows.length > 0) {
+        await client.query('ROLLBACK');
+        const blockers = liveRes.rows.map((r) => ({
+          slotIdentifier: r.slot_identifier,
+          sessionId: r.session_id,
+          reason: r.status === 'opening' ? 'deposit_in_progress' : 'rider_battery_present',
+          userName: r.user_name,
+          since: r.since,
+        }));
+        logger.warn(`Admin ${req.user.uid} reset of ${boothUid}${slotIdentifier ? `/${slotIdentifier}` : ''} blocked: ${blockers.length} live slot(s).`);
+        return res.status(409).json({
+          error: 'Reset blocked: a rider has a deposit in progress or a battery in the slot.',
+          requiresForce: true,
+          blockers,
+        });
+      }
+    }
 
     // 2. Find and terminate any active user sessions in the slot(s) being reset.
     // An active session is one that is not already in a terminal state (failed, cancelled, or a completed withdrawal).

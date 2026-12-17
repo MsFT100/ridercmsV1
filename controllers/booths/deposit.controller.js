@@ -66,7 +66,9 @@ router.post('/initiate-deposit', verifyFirebaseToken, async (/** @type {any} */ 
         logger.warn(`Cancelling stale 'opening' session ${session.id} for user ${firebaseUid} on slot ${session.slot_identifier} due to new deposit request.`);
         await client.query("UPDATE deposits SET status = 'cancelled' WHERE id = $1", [session.id]);
         if (session.slot_id) {
-          await client.query("UPDATE booth_slots SET status = 'available' WHERE id = $1", [session.slot_id]);
+          // Only free the slot while it is still waiting on this session; if another
+          // rider's battery has since taken the slot it must stay occupied.
+          await client.query("UPDATE booth_slots SET status = 'available' WHERE id = $1 AND status = 'opening'", [session.slot_id]);
         }
         // Clean up complete. Continue to find a fresh slot.
         continue; 
@@ -86,7 +88,7 @@ router.post('/initiate-deposit', verifyFirebaseToken, async (/** @type {any} */ 
 
         if (session.slot_id) {
           await client.query(
-            "UPDATE booth_slots SET status = 'available' WHERE id = $1",
+            "UPDATE booth_slots SET status = 'available' WHERE id = $1 AND status = 'opening'",
             [session.slot_id]
           );
         }

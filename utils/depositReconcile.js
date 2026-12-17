@@ -166,7 +166,32 @@ async function reconcileSlotDeposit(pgClient, slotId, slotIdentifier) {
      FROM deposits d
      WHERE d.slot_id = $1
        AND d.session_type = 'deposit'
-       AND d.status = 'failed'
+       AND (
+         d.status = 'failed'
+         -- A rider can lock the door at any time (there is no limit), so a hardware
+         -- 'deposit_timeout' / 'rejected_door_open' cancellation may be premature.
+         -- There is deliberately NO time window: instead the cancelled deposit must
+         -- still be the slot's latest deposit/withdrawal (nobody else has touched the
+         -- slot since) and the slot must hold no rental/placed battery identity, so a
+         -- battery that appears can only be this rider's. Bad-battery rejections
+         -- (no plug / voltage / temperature) and user cancellations are NOT recovered.
+         OR (
+           d.status = 'cancelled'
+           AND (d.notes LIKE '%Cancelled by hardware ACK: deposit_timeout%'
+                OR d.notes LIKE '%Cancelled by hardware ACK: rejected_door_open%')
+           AND NOT EXISTS (
+             SELECT 1 FROM deposits n
+             WHERE n.slot_id = d.slot_id
+               AND n.id > d.id
+               AND n.session_type IN ('deposit', 'withdrawal')
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM deposits rr
+             WHERE rr.return_slot_id = d.slot_id AND rr.id > d.id
+           )
+           AND (SELECT bs.current_battery_id FROM booth_slots bs WHERE bs.id = $1) IS NULL
+         )
+       )
        AND (
          d.battery_id IS NULL
          OR d.battery_id = (SELECT bs.current_battery_id FROM booth_slots bs WHERE bs.id = $1)
@@ -211,7 +236,7 @@ async function reconcileSlotDeposit(pgClient, slotId, slotIdentifier) {
            completed_at = COALESCE(completed_at, NOW()),
            notes = COALESCE(notes, '') || '\n[' || NOW() || '] Deposit reconciled: battery confirmed present in slot.'
        WHERE id = $1
-         AND status = 'failed'
+         AND status IN ('failed', 'cancelled')
        RETURNING id`,
       [depositId]
     );
@@ -220,7 +245,7 @@ async function reconcileSlotDeposit(pgClient, slotId, slotIdentifier) {
       reconciled = true;
       newStatus = 'completed';
       reason = 'battery_present';
-      logger.info(`Reconciled deposit ${depositId} on slot ${slotIdentifier}: 'failed' -> 'completed' (battery present in occupied slot).`);
+      logger.info(`Reconciled deposit ${depositId} on slot ${slotIdentifier}: '${previousStatus}' -> 'completed' (battery present in occupied slot).`);
     } else {
       reason = 'already_resolved';
     }

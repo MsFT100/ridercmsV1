@@ -72,9 +72,10 @@ describe('syncSlotState replays', () => {
   test('a replayed ACK from queued stale snapshots is handled once', async () => {
     const slot = uniqueSlot();
     // Three queued booth events, each carrying the same stale ACK plus fresh telemetry.
-    await syncSlotState('boothR', slot, slotWith('charging_resumed', { soc: 50 }), null);
-    await syncSlotState('boothR', slot, slotWith('charging_resumed', { soc: 51 }), null);
-    await syncSlotState('boothR', slot, slotWith('charging_resumed', { soc: 52 }), null);
+    const first = slotWith('charging_resumed', { soc: 50 });
+    await syncSlotState('boothR', slot, first, first); // already secured: no rising edge
+    await syncSlotState('boothR', slot, slotWith('charging_resumed', { soc: 51 }), first);
+    await syncSlotState('boothR', slot, slotWith('charging_resumed', { soc: 52 }), first);
     expect(isChargingWrites()).toHaveLength(1);
     expect(mockCommandUpdate).toHaveBeenCalledTimes(1); // ack cleared once, not three times
   });
@@ -99,5 +100,16 @@ describe('syncSlotState replays', () => {
     mockClient.query.mockClear();
     await syncSlotState('boothR', slot, slotWith('collection_complete', { soc: 52 }), null);
     expect(mockClient.query.mock.calls.filter(([t]) => t.includes('WITH selected AS'))).toHaveLength(0);
+  });
+});
+
+describe('hardware cancellation is recorded for later recovery', () => {
+  test('a deposit_timeout ACK cancels the opening deposit with the ACK name in its notes', async () => {
+    const slot = uniqueSlot();
+    await syncSlotState('boothC', slot, slotWith('deposit_timeout', { batteryInserted: false }), null);
+    const cancel = mockClient.query.mock.calls.find(([t]) => t.includes("SET status = 'cancelled'"));
+    expect(cancel).toBeTruthy();
+    expect(cancel[0]).toContain('Cancelled by hardware ACK: ');
+    expect(cancel[1]).toEqual([5, 'deposit_timeout']);
   });
 });

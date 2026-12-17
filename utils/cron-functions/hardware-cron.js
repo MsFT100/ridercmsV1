@@ -369,6 +369,129 @@ async function resolveStuckPendingWithdrawals() {
 }
 
 /**
+ * Completes rider deposits stuck in 'opening' while their battery is already secured.
+ *
+ * The normal completion paths are edge-driven (the 'deposit_accepted' ACK, or the
+ * moment telemetry first reports the battery secured while the slot is 'opening').
+ * If either is missed — a lost ACK, the slot's status moved on after a force-unlock or
+ * reset, a restart — nothing retries it, and the slot sat for hours as "deposit in
+ * progress" with the rider's battery inside and charging (slot013). This level-driven
+ * sweep re-checks live telemetry and finishes the deposit.
+ *
+ * There is no upper time limit on a rider locking the door, so age never cancels an
+ * opening deposit; the short settling delay below only avoids racing the normal path.
+ * @returns {Promise<number>} How many deposits were completed.
+ */
+async function completeStuckOpeningDeposits() {
+  const SETTLE_SECONDS = 60;
+  let rows = [];
+  let lookup;
+  try {
+    const pool = await poolPromise;
+    lookup = await pool.connect();
+    const res = await lookup.query(
+      `SELECT DISTINCT ON (d.slot_id) d.id, d.slot_id, s.slot_identifier, b.booth_uid
+       FROM deposits d
+       JOIN booth_slots s ON d.slot_id = s.id
+       JOIN booths b ON s.booth_id = b.id
+       WHERE d.session_type = 'deposit'
+         AND d.status = 'opening'
+         AND COALESCE(d.started_at, d.created_at) < NOW() - make_interval(secs => $1::int)
+       ORDER BY d.slot_id, d.created_at DESC`,
+      [SETTLE_SECONDS]
+    );
+    rows = res.rows;
+  } catch (error) {
+    logger.error('[CleanupCron] Error querying stuck opening deposits:', error);
+    return 0;
+  } finally {
+    if (lookup) lookup.release();
+  }
+
+  if (rows.length === 0) return 0;
+
+  const pool = await poolPromise;
+  const { handleDepositCompletion } = require('../firebaseSync');
+  const db = getDatabase();
+  let completed = 0;
+
+  for (const row of rows) {
+    let txClient;
+    try {
+      const snapshot = await db.ref(`booths/${row.booth_uid}/slots/${row.slot_identifier}`).get();
+      if (!snapshot.exists()) continue;
+      const telemetry = snapshot.val()?.telemetry || {};
+      const secured =
+        telemetry.batteryInserted === true &&
+        telemetry.doorClosed === true &&
+        telemetry.doorLocked === true &&
+        telemetry.plugConnected === true;
+      if (!secured) continue; // the rider has not finished yet — keep waiting, however long
+
+      txClient = await pool.connect();
+      await txClient.query('BEGIN');
+      const done = await handleDepositCompletion(txClient, row.booth_uid, row.slot_identifier, row.slot_id, telemetry);
+      await txClient.query('COMMIT');
+      if (done) {
+        completed += 1;
+        logger.warn(`[CleanupCron] Completed stuck opening deposit ${row.id} on ${row.booth_uid}/${row.slot_identifier}: battery is secured in the slot.`);
+      }
+    } catch (error) {
+      if (txClient) {
+        try { await txClient.query('ROLLBACK'); } catch (rollbackError) {
+          logger.error(`[CleanupCron] Rollback failed for stuck deposit ${row.id}:`, rollbackError);
+        }
+      }
+      logger.error(`[CleanupCron] Failed to complete stuck deposit ${row.id}:`, error);
+    } finally {
+      if (txClient) txClient.release();
+    }
+  }
+  return completed;
+}
+
+/**
+ * Cancels 'opening' deposits that a newer deposit on the same slot has superseded.
+ * A rider can lock the door at any time, so an 'opening' deposit is never expired by
+ * age — but once someone else has a newer opening/in-progress/completed deposit on the
+ * slot, the older rider has lost it. Without this the stale row kept showing
+ * "deposit in progress" under the previous rider's name (slot008).
+ * @returns {Promise<number>} How many stale deposits were cancelled.
+ */
+async function supersedeStaleOpeningDeposits() {
+  let client;
+  try {
+    const pool = await poolPromise;
+    client = await pool.connect();
+    const res = await client.query(
+      `UPDATE deposits d
+       SET status = 'cancelled',
+           updated_at = NOW(),
+           notes = COALESCE(d.notes, '') || '\n[' || NOW() || '] Superseded by a newer deposit on this slot.'
+       WHERE d.session_type = 'deposit'
+         AND d.status = 'opening'
+         AND EXISTS (
+           SELECT 1 FROM deposits n
+           WHERE n.slot_id = d.slot_id
+             AND n.session_type = 'deposit'
+             AND n.id > d.id
+             AND n.status IN ('opening', 'in_progress', 'completed')
+         )
+       RETURNING d.id`
+    );
+    if (res.rowCount > 0) {
+      logger.warn(`[CleanupCron] Cancelled ${res.rowCount} superseded opening deposit(s): ${res.rows.map((r) => r.id).join(', ')}.`);
+    }
+    return res.rowCount;
+  } catch (error) {
+    logger.error('[CleanupCron] Error superseding stale opening deposits:', error);
+    return 0;
+  } finally {
+    if (client) client.release();
+  }
+}
+
+/**
  * Resolves admin rental-stock placements stuck in 'opening' longer than the
  * placement timeout (default 2 minutes): the battery was never inserted, so the
  * slot is reverted to 'available', the pre-assigned battery is unpaired, and the
@@ -620,7 +743,19 @@ function startCronJob() {
     reconcileStaleSlots().catch((err) => {
       logger.error('[StaleSlotCron] Scheduled stale slot reconciliation failed:', err);
     });
+    supersedeStaleOpeningDeposits();
   }, 5 * 60 * 1000);
+
+  // Finish deposits whose battery is already secured but whose completion was missed.
+  setInterval(() => {
+    completeStuckOpeningDeposits().catch((err) => {
+      logger.error('[CleanupCron] Scheduled stuck opening deposit resolution failed:', err);
+    });
+  }, 60 * 1000);
+  completeStuckOpeningDeposits().catch(() => {});
+
+  // Clean any superseded opening deposits left from before this ran.
+  supersedeStaleOpeningDeposits();
 
   // Check charging conditions every 5 seconds
   setInterval(() => {
@@ -674,4 +809,6 @@ module.exports = {
   runWeeklyMaintenance,
   purgeFailedSessions,
   reconcileStaleSlots,
+  supersedeStaleOpeningDeposits,
+  completeStuckOpeningDeposits,
 };
