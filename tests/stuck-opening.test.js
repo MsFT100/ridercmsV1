@@ -80,7 +80,7 @@ describe('completeStuckOpeningDeposits (slot013: charging, locked, still "openin
     const [sql, params] = lookup.query.mock.calls[0];
     expect(sql).toContain("d.status = 'opening'");
     expect(sql).toContain('DISTINCT ON (d.slot_id)');
-    expect(params).toEqual([60]);
+    expect(params).toEqual([10]);
     expect(sql).not.toMatch(/INTERVAL '\d+ (hours?|days?)'/);
   });
 

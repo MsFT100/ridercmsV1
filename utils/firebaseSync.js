@@ -634,7 +634,7 @@ async function syncSlotState(boothUid, slotIdentifier, slotData, slotBefore) {
     const securedRisingEdge = securedNow && !isSecured(slotBefore?.telemetry);
     if (
       securedNow &&
-      (newStatus === 'opening' || (newStatus === 'occupied' && securedRisingEdge))
+      (newStatus === 'opening' || dbStatus === 'opening' || (newStatus === 'occupied' && securedRisingEdge))
     ) {
       try {
         const depositCompleted = await handleDepositCompletion(pgClient, boothUid, slotIdentifier, slotId, telemetry);

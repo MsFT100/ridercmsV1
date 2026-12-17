@@ -384,7 +384,7 @@ async function resolveStuckPendingWithdrawals() {
  * @returns {Promise<number>} How many deposits were completed.
  */
 async function completeStuckOpeningDeposits() {
-  const SETTLE_SECONDS = 60;
+  const SETTLE_SECONDS = 10;
   let rows = [];
   let lookup;
   try {
@@ -752,7 +752,7 @@ function startCronJob() {
     completeStuckOpeningDeposits().catch((err) => {
       logger.error('[CleanupCron] Scheduled stuck opening deposit resolution failed:', err);
     });
-  }, 60 * 1000);
+  }, 10 * 1000);
   completeStuckOpeningDeposits().catch(() => {});
 
   // Clean any superseded opening deposits left from before this ran.

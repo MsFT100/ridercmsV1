@@ -173,12 +173,16 @@ async function reconcileSlotDeposit(pgClient, slotId, slotIdentifier) {
          -- There is deliberately NO time window: instead the cancelled deposit must
          -- still be the slot's latest deposit/withdrawal (nobody else has touched the
          -- slot since) and the slot must hold no rental/placed battery identity, so a
-         -- battery that appears can only be this rider's. Bad-battery rejections
-         -- (no plug / voltage / temperature) and user cancellations are NOT recovered.
+         -- battery that appears can only be this rider's. Bad-battery hardware rejections
+         -- (no plug / voltage / temperature) are NOT recovered.
          OR (
            d.status = 'cancelled'
            AND (d.notes LIKE '%Cancelled by hardware ACK: deposit_timeout%'
-                OR d.notes LIKE '%Cancelled by hardware ACK: rejected_door_open%')
+                OR d.notes LIKE '%Cancelled by hardware ACK: rejected_door_open%'
+                -- The rider cancelled in the app but the battery went in anyway (the
+                -- hardware then accepted it). A user cancel writes no hardware note.
+                OR d.notes IS NULL
+                OR d.notes NOT LIKE '%Cancelled by hardware ACK%')
            AND NOT EXISTS (
              SELECT 1 FROM deposits n
              WHERE n.slot_id = d.slot_id
