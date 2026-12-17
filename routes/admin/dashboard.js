@@ -2,6 +2,7 @@ const { Router } = require('express');
 const logger = require('../../utils/logger.js');
 const poolPromise = require('../../db');
 const { verifyFirebaseToken, isAdmin } = require('../../middleware/auth');
+const { getRevenuePeriods } = require('../../utils/revenue');
 
 const router = Router();
 
@@ -115,6 +116,7 @@ router.get('/dashboard-summary', [verifyFirebaseToken, isAdmin], async (req, res
       swapsRes,
       sessionsRes,
       usersRes,
+      periods,
       trendRes,
       boothRevenueRes,
       newUsersCurrentRes,
@@ -125,6 +127,7 @@ router.get('/dashboard-summary', [verifyFirebaseToken, isAdmin], async (req, res
       client.query(queries.totalSwaps, [start, end]),
       client.query(queries.activeSessions),
       client.query(queries.totalUsers),
+      getRevenuePeriods(client),
       client.query(queries.swapVolumeTrend, [start, end]),
       client.query(queries.revenueByBooth, [start, end]),
       client.query(queries.newUsersCurrent, [start, end]),
@@ -136,6 +139,7 @@ router.get('/dashboard-summary', [verifyFirebaseToken, isAdmin], async (req, res
     const totalUsersCount = parseInt(usersRes.rows[0]?.totalUsers || 0, 10);
     const newUsersCurrent = parseInt(newUsersCurrentRes.rows[0]?.count || 0, 10);
     const newUsersPrevious = parseInt(newUsersPreviousRes.rows[0]?.count || 0, 10);
+    const { todayTransactions, todayRevenue, monthRevenue, monthTransactions } = periods;
 
     const summary = {
       totalRevenue,
@@ -143,6 +147,10 @@ router.get('/dashboard-summary', [verifyFirebaseToken, isAdmin], async (req, res
       totalSwaps: parseInt(swapsRes.rows[0]?.totalSwaps || 0, 10),
       activeSessions: parseInt(sessionsRes.rows[0]?.activeSessions || 0, 10),
       totalUsers: totalUsersCount,
+      todayTransactions,
+      todayRevenue,
+      monthRevenue,
+      monthTransactions,
       averageRevenuePerUser: totalUsersCount > 0 ? parseFloat((totalRevenue / totalUsersCount).toFixed(2)) : 0,
       userGrowth: {
         newUsers: newUsersCurrent,
