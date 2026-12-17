@@ -92,7 +92,9 @@ router.get('/sessions', [verifyFirebaseToken, isAdmin], async (req, res) => {
     endDate,
     slotIdentifier,
     userId,
-    sessionId
+    sessionId,
+    manual,
+    mine
   } = req.query;
 
   const pool = await poolPromise;
@@ -101,6 +103,15 @@ router.get('/sessions', [verifyFirebaseToken, isAdmin], async (req, res) => {
     let whereClauses = [];
     let queryParams = [];
     let paramIndex = 1;
+
+    // Manual-withdrawal accountability filters.
+    if (manual === 'true') {
+      whereClauses.push('d.is_manual = true');
+    }
+    if (mine === 'true') {
+      whereClauses.push(`d.is_manual = true AND d.initiated_by = $${paramIndex++}`);
+      queryParams.push(req.user.uid);
+    }
 
     if (searchTerm) {
       whereClauses.push(`(u.email ILIKE $${paramIndex} OR u.name ILIKE $${paramIndex} OR u.phone ILIKE $${paramIndex++})`);
@@ -114,13 +125,21 @@ router.get('/sessions', [verifyFirebaseToken, isAdmin], async (req, res) => {
       whereClauses.push(`d.session_type = $${paramIndex++}`);
       queryParams.push(sessionType);
     }
-    if (startDate) {
-      whereClauses.push(`d.created_at >= $${paramIndex++}`);
-      queryParams.push(startDate);
+    // The admin UI sends dateFrom/dateTo (YYYY-MM-DD); startDate/endDate are kept for compatibility.
+    const fromDate = startDate || req.query.dateFrom;
+    const toDate = endDate || req.query.dateTo;
+    if (fromDate) {
+      whereClauses.push(`d.created_at >= $${paramIndex++}::date`);
+      queryParams.push(fromDate);
     }
-    if (endDate) {
-      whereClauses.push(`d.created_at <= $${paramIndex++}`);
-      queryParams.push(endDate);
+    if (toDate) {
+      // Inclusive of the whole "to" day.
+      whereClauses.push(`d.created_at < ($${paramIndex++}::date + INTERVAL '1 day')`);
+      queryParams.push(toDate);
+    }
+    if (req.query.boothUid) {
+      whereClauses.push(`b.booth_uid = $${paramIndex++}`);
+      queryParams.push(req.query.boothUid);
     }
     if (slotIdentifier) {
       whereClauses.push(`s.slot_identifier = $${paramIndex++}`);
@@ -146,6 +165,7 @@ router.get('/sessions', [verifyFirebaseToken, isAdmin], async (req, res) => {
       LEFT JOIN booths b ON d.booth_id = b.id
       LEFT JOIN booth_slots s ON d.slot_id = s.id
       LEFT JOIN batteries bat ON d.battery_id = bat.id
+      LEFT JOIN users ia ON d.initiated_by = ia.user_id
       ${whereString}
     `;
 
@@ -154,8 +174,12 @@ router.get('/sessions', [verifyFirebaseToken, isAdmin], async (req, res) => {
         d.id, d.session_type AS "sessionType", d.status, d.amount,
         d.mpesa_checkout_id AS "mpesaCheckoutId", d.initial_charge_level AS "initialChargeLevel",
         d.created_at AS "createdAt", d.started_at AS "startedAt", d.completed_at AS "completedAt",
-        u.email AS "userEmail", u.phone AS "userPhoneNumber", b.booth_uid AS "boothUid", s.slot_identifier AS "slotIdentifier",
-        bat.battery_uid AS "batteryUid"
+        u.email AS "userEmail", u.name AS "userName", u.phone AS "userPhoneNumber", b.booth_uid AS "boothUid", s.slot_identifier AS "slotIdentifier",
+        bat.battery_uid AS "batteryUid",
+        d.is_manual AS "isManual",
+        d.initiated_by AS "initiatedBy",
+        COALESCE(d.initiated_by_name, ia.name) AS "initiatedByName",
+        COALESCE(d.initiated_by_email, ia.email) AS "initiatedByEmail"
       ${baseQuery}
       ORDER BY d.created_at DESC
       LIMIT $${paramIndex++} OFFSET $${paramIndex++};
@@ -215,12 +239,25 @@ router.delete('/sessions/:sessionId', [verifyFirebaseToken, isAdmin], async (req
     await client.query('BEGIN');
 
     // 1. Get the session details, specifically the slot_id
-    const sessionRes = await client.query('SELECT slot_id FROM deposits WHERE id = $1', [sessionId]);
+    const sessionRes = await client.query('SELECT slot_id, is_manual, status FROM deposits WHERE id = $1 FOR UPDATE', [sessionId]);
 
     if (sessionRes.rowCount === 0) {
+      await client.query('ROLLBACK');
       return res.status(404).json({ error: 'Session not found.' });
     }
-    const { slot_id: slotId } = sessionRes.rows[0];
+    const { slot_id: slotId, is_manual: isManual, status: sessionStatus } = sessionRes.rows[0];
+
+    // Audit protection: a manual withdrawal that was started/paid/completed is the
+    // accountability record for a battery leaving the booth and must never be deleted.
+    // Unpaid leftovers (pending / failed / cancelled) can still be cleaned up.
+    if (isManual && !['pending', 'failed', 'cancelled'].includes(sessionStatus)) {
+      await client.query('ROLLBACK');
+      logger.warn(`Admin (UID: ${req.user.uid}) attempted to delete protected manual withdrawal session ${sessionId} (status: ${sessionStatus}). Blocked.`);
+      return res.status(403).json({
+        error: 'Manual withdrawal sessions cannot be deleted. They are kept as an audit record.',
+        code: 'MANUAL_WITHDRAWAL_PROTECTED',
+      });
+    }
 
     // 2. If a slot is associated, reset it to a clean state
     if (slotId) {

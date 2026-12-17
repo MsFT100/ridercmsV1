@@ -5,6 +5,7 @@ const { verifyFirebaseToken, isAdmin } = require('../../middleware/auth');
 const { initiateSTKPush, querySTKStatus } = require('../../utils/mpesa');
 const { completePaidWithdrawal } = require('../../utils/sessionUtils');
 const { getRevenuePeriods } = require('../../utils/revenue');
+const { resolveAdminIdentity } = require('../../utils/adminIdentity');
 
 const router = Router();
 
@@ -393,11 +394,13 @@ router.post('/payments/manual-withdraw', [verifyFirebaseToken, isAdmin], async (
     const consumedDepositId = depositCreditRes.rows[0].id;
 
     // 6. Create a manual withdrawal session
+    const admin = await resolveAdminIdentity(client, req.user);
     const sessionRes = await client.query(
-      `INSERT INTO deposits (user_id, booth_id, slot_id, session_type, status, amount, consumed_deposit_id, notes)
-       VALUES ($1, $2, $3, 'withdrawal', 'pending', $4, $5, 'manual_withdrawal')
+      `INSERT INTO deposits (user_id, booth_id, slot_id, session_type, status, amount, consumed_deposit_id, notes,
+                             is_manual, initiated_by, initiated_by_name, initiated_by_email)
+       VALUES ($1, $2, $3, 'withdrawal', 'pending', $4, $5, 'manual_withdrawal', true, $6, $7, $8)
        RETURNING id`,
-      [userId, boothId, slotId, amount, consumedDepositId]
+      [userId, boothId, slotId, amount, consumedDepositId, admin.uid, admin.name, admin.email]
     );
     const sessionId = sessionRes.rows[0].id;
 

@@ -178,6 +178,29 @@ const initializeDatabase = async () => {
     // Add 'notes' column to 'deposits'
     await runAlteration('deposits', 'notes', 'ALTER TABLE deposits ADD COLUMN notes TEXT;', "Added 'notes' column to 'deposits' table.");
 
+    // --- Manual-withdrawal accountability (additive only; nothing is deleted) ---
+    // is_manual      : session was created by an admin via a manual-withdraw flow.
+    // initiated_by   : Firebase UID of that admin (NULL for legacy rows where it was never recorded).
+    // initiated_by_name / _email : snapshot taken at creation so attribution survives
+    //                  even if the admin's user row is later changed or removed.
+    await client.query(`
+      ALTER TABLE deposits
+        ADD COLUMN IF NOT EXISTS is_manual BOOLEAN NOT NULL DEFAULT false,
+        ADD COLUMN IF NOT EXISTS initiated_by VARCHAR(255),
+        ADD COLUMN IF NOT EXISTS initiated_by_name VARCHAR(255),
+        ADD COLUMN IF NOT EXISTS initiated_by_email VARCHAR(255);
+    `);
+    // Mark legacy manual withdrawals (admin unknown -> initiated_by stays NULL).
+    const manualBackfill = await client.query(`
+      UPDATE deposits SET is_manual = true
+      WHERE is_manual = false
+        AND session_type = 'withdrawal'
+        AND (notes = 'manual_withdrawal' OR notes LIKE 'Manual admin withdraw%' OR notes LIKE 'manual_withdrawal%');
+    `);
+    if (manualBackfill.rowCount > 0) {
+      logger.info(`Marked ${manualBackfill.rowCount} legacy manual withdrawal(s) in 'deposits' (initiator unknown).`);
+    }
+
     // Add 'fcm_token' column to 'users'
     await runAlteration(
       'users',
@@ -371,6 +394,19 @@ const initializeDatabase = async () => {
     // dev booth flow behaves identically (e.g. rental returns need return_slot_id).
     await runAlteration('deposits', 'notes', 'ALTER TABLE deposits ADD COLUMN notes TEXT;', "Added 'notes' column to 'dev.deposits' table.");
     await runAlteration('deposits', 'return_slot_id', 'ALTER TABLE deposits ADD COLUMN return_slot_id INT REFERENCES booth_slots(id) ON DELETE SET NULL;', "Added 'return_slot_id' column to 'dev.deposits' table.");
+    await client.query(`
+      ALTER TABLE deposits
+        ADD COLUMN IF NOT EXISTS is_manual BOOLEAN NOT NULL DEFAULT false,
+        ADD COLUMN IF NOT EXISTS initiated_by VARCHAR(255),
+        ADD COLUMN IF NOT EXISTS initiated_by_name VARCHAR(255),
+        ADD COLUMN IF NOT EXISTS initiated_by_email VARCHAR(255);
+    `);
+    await client.query(`
+      UPDATE deposits SET is_manual = true
+      WHERE is_manual = false
+        AND session_type = 'withdrawal'
+        AND (notes = 'manual_withdrawal' OR notes LIKE 'Manual admin withdraw%' OR notes LIKE 'manual_withdrawal%');
+    `);
     await runAlteration('batteries', 'withdrawn_at', 'ALTER TABLE batteries ADD COLUMN withdrawn_at TIMESTAMPTZ;', "Added 'withdrawn_at' column to 'dev.batteries' table.");
     await runAlteration('batteries', 'withdrawal_reason', 'ALTER TABLE batteries ADD COLUMN withdrawal_reason VARCHAR(255);', "Added 'withdrawal_reason' column to 'dev.batteries' table.");
     await runAlteration('batteries', 'withdrawal_notes', 'ALTER TABLE batteries ADD COLUMN withdrawal_notes TEXT;', "Added 'withdrawal_notes' column to 'dev.batteries' table.");

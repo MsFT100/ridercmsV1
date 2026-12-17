@@ -5,6 +5,7 @@ const logger = require('../../utils/logger.js');
 const poolPromise = require('../../db');
 const { verifyFirebaseToken, isAdmin } = require('../../middleware/auth');
 const { reconcileSlotDeposit } = require('../../utils/depositReconcile');
+const { resolveAdminIdentity } = require('../../utils/adminIdentity');
 
 const router = Router();
 
@@ -1833,13 +1834,16 @@ router.post('/booths/:boothUid/slots/:slotIdentifier/manual-withdraw', [verifyFi
     const totalCost = Number(Math.max(baseSwapFee, chargeComponent).toFixed(2));
 
     // 8. Create withdrawal session as PENDING (not completed)
+    const admin = await resolveAdminIdentity(client, req.user);
     const insertRes = await client.query(`
       INSERT INTO deposits
-        (user_id, booth_id, slot_id, session_type, status, amount, initial_charge_level, consumed_deposit_id, notes)
+        (user_id, booth_id, slot_id, session_type, status, amount, initial_charge_level, consumed_deposit_id, notes,
+         is_manual, initiated_by, initiated_by_name, initiated_by_email)
       VALUES
-        ($1, $2, $3, 'withdrawal', 'pending', $4, $5, $6, 'Manual admin withdraw — awaiting M-Pesa payment')
+        ($1, $2, $3, 'withdrawal', 'pending', $4, $5, $6, 'Manual admin withdraw — awaiting M-Pesa payment',
+         true, $7, $8, $9)
       RETURNING id
-    `, [userId, boothId, slotId, totalCost, currentChargeLevel, depositCreditId]);
+    `, [userId, boothId, slotId, totalCost, currentChargeLevel, depositCreditId, admin.uid, admin.name, admin.email]);
 
     const newSessionId = insertRes.rows[0].id;
 

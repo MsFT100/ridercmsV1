@@ -244,6 +244,25 @@ router.delete('/users/:uid', [verifyFirebaseToken, isAdmin], async (req, res) =>
   try {
     await pgClient.query('BEGIN');
 
+    // 0. Audit protection: deleting a user row cascades to their sessions (deposits),
+    // which would erase manual-withdrawal records. If this user is the rider on, or the
+    // admin who initiated, any manual withdrawal, soft-delete instead: disable the
+    // Firebase account and mark the row inactive. Nothing is removed.
+    const protectedRes = await pgClient.query(
+      'SELECT 1 FROM deposits WHERE is_manual = true AND (user_id = $1 OR initiated_by = $1) LIMIT 1',
+      [uid]
+    );
+    if (protectedRes.rowCount > 0) {
+      await admin.auth().updateUser(uid, { disabled: true });
+      await pgClient.query("UPDATE users SET status = 'inactive' WHERE user_id = $1", [uid]);
+      await pgClient.query('COMMIT');
+      logger.warn(`Admin (UID: ${req.user.uid}) requested deletion of user ${uid}, who is tied to manual withdrawal records. Soft-deleted (disabled + inactive) instead.`);
+      return res.status(200).json({
+        softDeleted: true,
+        message: 'User has manual withdrawal records, so they were deactivated instead of deleted. Their history is preserved.',
+      });
+    }
+
     // 1. Delete the user from Firebase Authentication first.
     // If this fails, the transaction will be rolled back and nothing will happen in the local DB.
     await admin.auth().deleteUser(uid);
