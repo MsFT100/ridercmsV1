@@ -1,9 +1,10 @@
-const { Router } = require('express');
+﻿const { Router } = require('express');
 const logger = require('../../utils/logger.js');
 const poolPromise = require('../../db');
 const { verifyFirebaseToken, isAdmin } = require('../../middleware/auth');
 const { initiateSTKPush, querySTKStatus } = require('../../utils/mpesa');
 const { completePaidWithdrawal } = require('../../utils/sessionUtils');
+const { getRevenuePeriods } = require('../../utils/revenue');
 
 const router = Router();
 
@@ -83,6 +84,14 @@ const router = Router();
  *               type: number
  *               format: float
  *               description: Sum of amounts for successful payments matching the filters.
+ *             todaySuccessfulAmount:
+ *               type: number
+ *               format: float
+ *               description: Global sum of amounts for successful payments received today (Africa/Nairobi business day starting 00:00, independent of filters).
+ *             monthSuccessfulAmount:
+ *               type: number
+ *               format: float
+ *               description: Global sum of amounts for successful payments received this month (Africa/Nairobi month start, independent of filters).
  *   500:
  *     description: Internal server error.
  */
@@ -193,16 +202,21 @@ router.get('/payments', [verifyFirebaseToken, isAdmin], async (req, res) => {
       ${sumWhereString};
     `;
 
-    const [dataRes, countRes, sumRes] = await Promise.all([
+    // Global headline revenue (today / this month): shared with the dashboard summary
+    // via utils/revenue.js so both sections always agree.
+    const [dataRes, countRes, sumRes, revenuePeriodsRes] = await Promise.all([
       client.query(dataQuery, [...queryParams, limit, offset]),
       client.query(countQuery, queryParams),
-      client.query(totalSuccessfulAmountQuery, sumQueryParams)
+      client.query(totalSuccessfulAmountQuery, sumQueryParams),
+      getRevenuePeriods(client)
     ]);
 
     res.status(200).json({
       payments: dataRes.rows,
       total: parseInt(countRes.rows[0].count, 10),
-      totalSuccessfulAmount: parseFloat(sumRes.rows[0].totalSuccessfulAmount || 0)
+      totalSuccessfulAmount: parseFloat(sumRes.rows[0].totalSuccessfulAmount || 0),
+      todaySuccessfulAmount: revenuePeriodsRes.todayRevenue,
+      monthSuccessfulAmount: revenuePeriodsRes.monthRevenue
     });
   } catch (error) {
     logger.error('Failed to get payments for admin:', error);
@@ -516,7 +530,7 @@ router.get('/payments/status/:sessionId', [verifyFirebaseToken, isAdmin], async 
       return res.status(200).json({ success: false, status: session.status, sessionId: session.id });
     }
 
-    // Still pending — optionally self-heal by querying M-Pesa
+    // Still pending â€” optionally self-heal by querying M-Pesa
     if (session.mpesa_checkout_id && session.started_at) {
       const secondsSinceStart = (Date.now() - new Date(session.started_at).getTime()) / 1000;
       if (secondsSinceStart > 60) {
@@ -547,3 +561,4 @@ router.get('/payments/status/:sessionId', [verifyFirebaseToken, isAdmin], async 
 });
 
 module.exports = router;
+
